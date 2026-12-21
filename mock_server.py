@@ -18,9 +18,21 @@ DEFAULT_PORT = 8787
 MAX_BODY_BYTES = 65_536
 
 
+def is_loopback_host(host: str) -> bool:
+    """Return True only if host resolves strictly to a loopback address."""
+    normalized = host.strip().lower()
+    if normalized in ("", "localhost"):
+        return True
+    try:
+        import ipaddress
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
 class BridgeMockHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "GhostMockBridge/1.1"
+    server_version = "GhostMockBridge/1.2"
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -85,7 +97,9 @@ class BridgeMockHandler(BaseHTTPRequestHandler):
 
 def create_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
     """Create a localhost-only ThreadingHTTPServer for bridge failover tests."""
-    safe_host = "127.0.0.1" if host in ("", "0.0.0.0", "localhost") else host
+    if not is_loopback_host(host):
+        raise ValueError(f"Refusing non-loopback bind host: {host!r}")
+    safe_host = "127.0.0.1" if host.strip().lower() in ("", "localhost") else host.strip()
     server = ThreadingHTTPServer((safe_host, port), BridgeMockHandler)
     server.daemon_threads = True
     return server

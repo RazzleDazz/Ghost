@@ -32,13 +32,15 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
         run: |
-          python -m pytest -v --timeout=15
+          python -m pytest -v -p timeout --timeout=15
 
-      - name: Verify agent CLI, hash-chain, AST scan & SQLite maintenance
+      - name: Verify agent CLI, dry-run, hash-chain, AST scan & SQLite maintenance
         env:
           GHOST_DB_PATH: /tmp/ci_ghost_events.db
           GHOST_LOG_DIR: /tmp/ci_logs
         run: |
+          python agent.py --dry-run
           python agent.py
           python agent.py --verify-chain
+          python autonomous_bridge.py --help
           python ast_and_db_tools.py

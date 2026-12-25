@@ -339,3 +339,30 @@ def test_agent_cli_dry_run_makes_no_writes(tmp_path: Path, capsys: pytest.Captur
     captured = json.loads(capsys.readouterr().out)
     assert captured["dry_run"] is True
     assert "payload" in captured
+
+
+def test_bridge_baseline_drift_and_health_storage_detail(tmp_path: Path) -> None:
+    db_file = tmp_path / "bridge_drift.db"
+    log_dir = tmp_path / "logs"
+
+    # First audit -> no baseline yet
+    agent.run_audit(db_path=db_file, log_dir=log_dir)
+    first_drift = autonomous_bridge.execute_allowed_tool(
+        "check_baseline_drift", {}, db_path=db_file
+    )
+    assert first_drift["ok"] is True
+    assert first_drift["result"]["has_baseline"] is False
+
+    # Second audit -> baseline exists
+    agent.run_audit(db_path=db_file, log_dir=log_dir)
+    second_drift = autonomous_bridge.execute_allowed_tool(
+        "check_baseline_drift", {}, db_path=db_file
+    )
+    assert second_drift["ok"] is True
+    assert second_drift["result"]["has_baseline"] is True
+
+    # Health tool exposes structured storage_detail with low_storage_warning flag
+    health = autonomous_bridge.execute_allowed_tool("check_device_health", {})
+    assert health["ok"] is True
+    assert "low_storage_warning" in health["result"]["storage_detail"]
+

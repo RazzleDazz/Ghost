@@ -27,16 +27,17 @@ flowchart LR
 ```
 
 ### Exposed Gemini Tool Allowlist (`autonomous_bridge.py`)
-No shell execution or arbitrary file paths are exposed to the LLM. Only six allowlisted local tools with strict type validation can be invoked:
+No shell execution or arbitrary file paths are exposed to the LLM. Only seven allowlisted local tools with strict type validation can be invoked:
 
 | Tool | Backing Module | Purpose |
 |---|---|---|
-| `run_security_audit` | `agent.run_audit` | Collects interfaces, listening sockets, security binaries, and battery status (`dry_run=true` by default) |
+| `run_security_audit` | `agent.run_audit` | Collects interfaces (with Android 15 `ip`/`ifconfig` fallback), listening sockets, storage warning, security binaries, and battery status (`dry_run=true` by default) |
 | `verify_audit_chain` | `agent.verify_hash_chain` | Verifies genesis-to-head SHA-256 integrity of `ghost_events.db` |
-| `collect_network_snapshot` | `agent.collect_interfaces` + `collect_sockets` | Rootless `/proc/net` interface counters and listening TCP/UDP sockets |
-| `check_device_health` | `agent.get_battery_telemetry` + storage/binaries | Battery throttling telemetry (`termux-battery-status`), binary inventory, disk free space |
+| `collect_network_snapshot` | `agent.collect_interfaces` + `collect_sockets` | Rootless `/proc/net` (or Android 15 `ip`/`ifconfig`) interface enumeration and listening TCP/UDP sockets |
+| `check_device_health` | `agent.get_battery_telemetry` + storage/binaries | Battery throttling telemetry (`termux-battery-status`), binary inventory, structured disk free-space & low-storage alert |
 | `scan_codebase_ast` | `ast_and_db_tools.scan_python_ast` | Static AST check for `eval`, `exec`, `os.system`, `subprocess.Popen`, `pickle`, or `shell=True` |
 | `maintain_event_db` | `ast_and_db_tools.maintain_sqlite` | WAL `TRUNCATE` checkpoint, incremental vacuum, and `PRAGMA integrity_check` |
+| `check_baseline_drift` | `agent.detect_baseline_drift` | Compares the two latest recorded `security_audit` events for added/removed binaries, interfaces, or listening sockets |
 
 ---
 

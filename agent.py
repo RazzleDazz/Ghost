@@ -258,17 +258,97 @@ def collect_sockets() -> List[Dict[str, str]]:
     return sockets
 
 
+def _parse_ip_link_output(output: str) -> List[Dict[str, Any]]:
+    """Parse `ip -o link show` output into interface records without exposing IP addresses."""
+    interfaces: List[Dict[str, Any]] = []
+    for line in output.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) < 3:
+            continue
+        iface = parts[1].strip().split("@", 1)[0]
+        if not iface:
+            continue
+        detail = parts[2]
+        state = "UNKNOWN"
+        tokens = detail.split()
+        for idx, tok in enumerate(tokens):
+            if tok == "state" and idx + 1 < len(tokens):
+                state = tokens[idx + 1].upper()
+                break
+        if state == "UP" or iface in ("lo", "wlan0", "tun0"):
+            interfaces.append(
+                {
+                    "interface": iface,
+                    "state": state,
+                    "rx_bytes": None,
+                    "tx_bytes": None,
+                    "source": "ip",
+                }
+            )
+    return interfaces
+
+
+def _parse_ifconfig_output(output: str) -> List[Dict[str, Any]]:
+    """Parse `ifconfig` output into interface records without exposing IP addresses."""
+    interfaces: List[Dict[str, Any]] = []
+    for line in output.splitlines():
+        if not line or line[0].isspace():
+            continue
+        if ":" in line:
+            iface, rest = line.split(":", 1)
+            iface = iface.strip()
+            if not iface or " " in iface:
+                continue
+            state = "UP" if "UP" in rest.upper() else "DOWN"
+            if state == "UP" or iface in ("lo", "wlan0", "tun0"):
+                interfaces.append(
+                    {
+                        "interface": iface,
+                        "state": state,
+                        "rx_bytes": None,
+                        "tx_bytes": None,
+                        "source": "ifconfig",
+                    }
+                )
+    return interfaces
+
+
+def _collect_interfaces_fallback() -> List[Dict[str, Any]]:
+    """Fallback interface enumeration for Android 15+ where /proc/net/dev is SELinux-restricted."""
+    for binary, cmd, parser in (
+        ("ip", ["ip", "-o", "link", "show"], _parse_ip_link_output),
+        ("ifconfig", ["ifconfig"], _parse_ifconfig_output),
+    ):
+        if not shutil.which(binary):
+            continue
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = parser(proc.stdout)
+                if parsed:
+                    return parsed
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+    return []
+
+
 def collect_interfaces() -> List[Dict[str, Any]]:
-    """Enumerate active network interfaces and byte counters from /proc/net/dev."""
+    """Enumerate active network interfaces from /proc/net/dev with Android 15 fallback."""
     interfaces: List[Dict[str, Any]] = []
     dev_path = Path("/proc/net/dev")
     if not dev_path.exists():
-        return interfaces
+        return _collect_interfaces_fallback()
 
     try:
         lines = dev_path.read_text(encoding="utf-8").splitlines()[2:]
     except PermissionError:
-        return interfaces
+        return _collect_interfaces_fallback()
 
     for line in lines:
         if ":" not in line:
@@ -296,6 +376,45 @@ def collect_security_binaries() -> Dict[str, Optional[str]]:
     return {binary: shutil.which(binary) for binary in SECURITY_BINARIES}
 
 
+def collect_storage_telemetry(
+    target_path: Path = BASE_DIR,
+    min_free_gb: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Collect local disk usage metrics and evaluate low-storage warning threshold."""
+    if min_free_gb is None:
+        raw_thresh = os.environ.get("GHOST_MIN_FREE_GB", "5.0")
+        try:
+            threshold = max(0.0, float(raw_thresh))
+        except ValueError:
+            threshold = 5.0
+    else:
+        threshold = max(0.0, float(min_free_gb))
+
+    try:
+        usage = shutil.disk_usage(str(target_path))
+    except OSError as exc:
+        return {
+            "free_gb": None,
+            "total_gb": None,
+            "used_pct": None,
+            "threshold_gb": threshold,
+            "low_storage_warning": False,
+            "error": str(exc),
+        }
+
+    gib = 1024 ** 3
+    free_gb = round(usage.free / gib, 2)
+    total_gb = round(usage.total / gib, 2)
+    used_pct = round((usage.used / usage.total) * 100.0, 1) if usage.total > 0 else 0.0
+    return {
+        "free_gb": free_gb,
+        "total_gb": total_gb,
+        "used_pct": used_pct,
+        "threshold_gb": threshold,
+        "low_storage_warning": free_gb < threshold,
+    }
+
+
 def get_battery_telemetry() -> Optional[Dict[str, Any]]:
     """Query Termux:API battery status safely with a strict 2-second timeout."""
     if not shutil.which("termux-battery-status"):
@@ -320,6 +439,87 @@ def get_battery_telemetry() -> Optional[Dict[str, Any]]:
     return None
 
 
+def detect_baseline_drift(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """Compare the two latest security_audit events in audit_events for configuration drift."""
+    rows = conn.execute(
+        """
+        SELECT id, timestamp_utc, payload_json
+        FROM audit_events
+        WHERE event_type = 'security_audit'
+        ORDER BY id DESC
+        LIMIT 2;
+        """
+    ).fetchall()
+
+    if len(rows) < 2:
+        return {
+            "has_baseline": False,
+            "drift_detected": False,
+            "audit_count": len(rows),
+            "message": "Need at least 2 recorded security_audit events to compare baseline drift.",
+        }
+
+    latest_row, prev_row = rows[0], rows[1]
+    latest_payload = json.loads(latest_row["payload_json"])
+    prev_payload = json.loads(prev_row["payload_json"])
+
+    prev_bins = {k for k, v in (prev_payload.get("binaries") or {}).items() if v}
+    latest_bins = {k for k, v in (latest_payload.get("binaries") or {}).items() if v}
+
+    prev_ifaces = {
+        item.get("interface", "")
+        for item in (prev_payload.get("interfaces") or [])
+        if isinstance(item, dict) and item.get("interface")
+    }
+    latest_ifaces = {
+        item.get("interface", "")
+        for item in (latest_payload.get("interfaces") or [])
+        if isinstance(item, dict) and item.get("interface")
+    }
+
+    prev_sockets = {
+        f"{item.get('proto', '')}:{item.get('local', '')}"
+        for item in (prev_payload.get("listening_sockets") or [])
+        if isinstance(item, dict) and item.get("local")
+    }
+    latest_sockets = {
+        f"{item.get('proto', '')}:{item.get('local', '')}"
+        for item in (latest_payload.get("listening_sockets") or [])
+        if isinstance(item, dict) and item.get("local")
+    }
+
+    binaries_added = sorted(latest_bins - prev_bins)
+    binaries_removed = sorted(prev_bins - latest_bins)
+    interfaces_added = sorted(latest_ifaces - prev_ifaces)
+    interfaces_removed = sorted(prev_ifaces - latest_ifaces)
+    sockets_added = sorted(latest_sockets - prev_sockets)
+    sockets_removed = sorted(prev_sockets - latest_sockets)
+
+    drift_detected = bool(
+        binaries_added
+        or binaries_removed
+        or interfaces_added
+        or interfaces_removed
+        or sockets_added
+        or sockets_removed
+    )
+
+    return {
+        "has_baseline": True,
+        "drift_detected": drift_detected,
+        "previous_event_id": prev_row["id"],
+        "previous_timestamp_utc": prev_row["timestamp_utc"],
+        "latest_event_id": latest_row["id"],
+        "latest_timestamp_utc": latest_row["timestamp_utc"],
+        "binaries_added": binaries_added,
+        "binaries_removed": binaries_removed,
+        "interfaces_added": interfaces_added,
+        "interfaces_removed": interfaces_removed,
+        "sockets_added": sockets_added,
+        "sockets_removed": sockets_removed,
+    }
+
+
 def run_audit(
     db_path: Path = DB_PATH,
     log_dir: Path = LOG_DIR,
@@ -337,6 +537,7 @@ def run_audit(
     payload: Dict[str, Any] = {
         "throttled_low_battery": throttled,
         "battery": battery,
+        "storage": collect_storage_telemetry(),
         "interfaces": collect_interfaces(),
         "listening_sockets": [] if throttled else collect_sockets(),
         "binaries": collect_security_binaries(),
@@ -409,6 +610,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Verify SHA-256 hash chain integrity of ghost_events.db",
     )
     parser.add_argument(
+        "--diff-baseline",
+        action="store_true",
+        help="Compare the two latest security_audit events in ghost_events.db for drift",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Collect telemetry and print JSON without writing to SQLite or log files",
@@ -434,6 +640,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 0
             print(f"[ALERT] {error}", file=sys.stderr)
             return 2
+
+    if args.diff_baseline:
+        with get_db_connection(args.db) as conn:
+            init_db(conn)
+            drift = detect_baseline_drift(conn)
+        print(json.dumps(drift, indent=2))
+        return 0
 
     if args.dry_run:
         result = run_audit(db_path=args.db, dry_run=True)

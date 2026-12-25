@@ -107,6 +107,14 @@ GEMINI_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
             "properties": {},
         },
     },
+    {
+        "name": "check_baseline_drift",
+        "description": "Compare the two latest security_audit events in ghost_events.db for added/removed binaries, interfaces, or listening sockets.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {},
+        },
+    },
 ]
 
 _TOOL_ARG_SCHEMAS: Dict[str, Dict[str, type]] = {
@@ -116,6 +124,7 @@ _TOOL_ARG_SCHEMAS: Dict[str, Dict[str, type]] = {
     "check_device_health": {},
     "scan_codebase_ast": {},
     "maintain_event_db": {},
+    "check_baseline_drift": {},
 }
 
 
@@ -403,6 +412,7 @@ def execute_allowed_tool(
                     "battery": agent.get_battery_telemetry(),
                     "binaries": agent.collect_security_binaries(),
                     "storage": agent.check_storage_metrics(dry_run=False),
+                    "storage_detail": agent.collect_storage_telemetry(),
                 },
             }
         elif tool_name == "scan_codebase_ast":
@@ -418,6 +428,11 @@ def execute_allowed_tool(
         elif tool_name == "maintain_event_db":
             report = ast_and_db_tools.maintain_sqlite(db_path)
             result = {"ok": True, "tool": tool_name, "result": report}
+        elif tool_name == "check_baseline_drift":
+            with agent.get_db_connection(db_path) as conn:
+                agent.init_db(conn)
+                drift = agent.detect_baseline_drift(conn)
+            result = {"ok": True, "tool": tool_name, "result": drift}
         else:
             return {"ok": False, "tool": sanitize_text(str(tool_name)), "error": "unknown_tool"}
     except Exception as exc:

@@ -320,7 +320,11 @@ def get_battery_telemetry() -> Optional[Dict[str, Any]]:
     return None
 
 
-def run_audit(db_path: Path = DB_PATH, log_dir: Path = LOG_DIR) -> Dict[str, Any]:
+def run_audit(
+    db_path: Path = DB_PATH,
+    log_dir: Path = LOG_DIR,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
     """Execute a full security audit sweep and persist results to SQLite and JSON log."""
     battery = get_battery_telemetry()
     throttled = bool(
@@ -338,6 +342,15 @@ def run_audit(db_path: Path = DB_PATH, log_dir: Path = LOG_DIR) -> Dict[str, Any
         "binaries": collect_security_binaries(),
     }
 
+    if dry_run:
+        return {
+            "dry_run": True,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "event_type": "security_audit",
+            "host_node": os.uname().nodename,
+            "payload": payload,
+        }
+
     with get_db_connection(db_path) as conn:
         init_db(conn)
         meta = record_event(conn, "security_audit", payload)
@@ -348,43 +361,6 @@ def run_audit(db_path: Path = DB_PATH, log_dir: Path = LOG_DIR) -> Dict[str, Any
     output = {**meta, "payload": payload}
     log_file.write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
     return output
-
-
-def main(argv: Optional[List[str]] = None) -> int:
-    parser = parse_args(argv) if False else argparse.ArgumentParser(description="Ghost Agent Local Security Auditor")
-    parser.add_argument(
-        "--verify-chain",
-        action="store_true",
-        help="Verify SHA-256 hash chain integrity of ghost_events.db",
-    )
-    parser.add_argument(
-        "--db",
-        type=Path,
-        default=DB_PATH,
-        help="Path to SQLite database file",
-    )
-    args = parser.parse_args(argv)
-
-    with get_db_connection(args.db) as conn:
-        init_db(conn)
-        if args.verify_chain:
-            valid, count, error = verify_hash_chain(conn)
-            if valid:
-                print(f"[OK] Hash chain verified across {count} event(s).")
-                return 0
-            print(f"[ALERT] {error}", file=sys.stderr)
-            return 2
-
-    result = run_audit(db_path=args.db)
-    print(
-        f"[OK] Recorded event #{result['id']} ({result['event_type']}) "
-        f"hash={result['event_hash'][:12]}..."
-    )
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
 
 
 def run_cmd_check(name: str, cmd: list[str], dry_run: bool = False, timeout: int = 15) -> str:
@@ -425,12 +401,17 @@ def check_storage_metrics(dry_run: bool = False) -> str:
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    """Backward-compatible CLI argument parser."""
+    """CLI argument parser for Ghost Agent."""
     parser = argparse.ArgumentParser(description="Ghost Agent Local Security Auditor")
     parser.add_argument(
         "--verify-chain",
         action="store_true",
         help="Verify SHA-256 hash chain integrity of ghost_events.db",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Collect telemetry and print JSON without writing to SQLite or log files",
     )
     parser.add_argument(
         "--db",
@@ -439,3 +420,33 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Path to SQLite database file",
     )
     return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+
+    if args.verify_chain:
+        with get_db_connection(args.db) as conn:
+            init_db(conn)
+            valid, count, error = verify_hash_chain(conn)
+            if valid:
+                print(f"[OK] Hash chain verified across {count} event(s).")
+                return 0
+            print(f"[ALERT] {error}", file=sys.stderr)
+            return 2
+
+    if args.dry_run:
+        result = run_audit(db_path=args.db, dry_run=True)
+        print(json.dumps(result, indent=2))
+        return 0
+
+    result = run_audit(db_path=args.db)
+    print(
+        f"[OK] Recorded event #{result['id']} ({result['event_type']}) "
+        f"hash={result['event_hash'][:12]}..."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

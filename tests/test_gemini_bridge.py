@@ -111,7 +111,7 @@ def test_gemini_function_calling_multiturn_and_secret_hygiene(
 
     outcome = autonomous_bridge.run_gemini_function_calling(
         prompt="Run a read-only audit and verify the hash chain.",
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         db_path=db_file,
         log_dir=log_dir,
         audit_log_path=audit_file,

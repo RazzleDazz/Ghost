@@ -143,7 +143,7 @@
       "--------------------------",
       "Track:       " + track,
       "Environment: " + env,
-      "Reference:   https://github.com/RazzleDazz/Ghost (v0.2.0)",
+      "Reference:   https://github.com/RazzleDazz/Ghost (v0.3.0)",
       "",
       "Notes:",
       notes,

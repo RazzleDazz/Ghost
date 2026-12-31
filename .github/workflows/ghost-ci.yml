@@ -39,8 +39,14 @@ jobs:
           GHOST_DB_PATH: /tmp/ci_ghost_events.db
           GHOST_LOG_DIR: /tmp/ci_logs
         run: |
+          bash -n run.sh
+          bash -n kit/install.sh
           python agent.py --dry-run
           python agent.py
           python agent.py --verify-chain
+          python agent.py --diff-baseline
           python autonomous_bridge.py --help
+          python maintenance.py --cleanup --dry-run --db /tmp/ci_ghost_events.db --log-dir /tmp/ci_logs
+          python maintenance.py --digest --db /tmp/ci_ghost_events.db
+          python zero_trust_check.py --skip-remote
           python ast_and_db_tools.py

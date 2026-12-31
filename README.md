@@ -69,7 +69,19 @@ If `GEMINI_API_KEY` is unset or the Gemini API is unreachable, `autonomous_bridg
 python3 mock_server.py --host 127.0.0.1 --port 8787
 ```
 
-### 5. Run the offline test suite & static checks
+### 5. Run storage hygiene & generate a sanitized audit digest
+```bash
+python3 maintenance.py --cleanup --dry-run
+python3 maintenance.py --cleanup --digest --output ./logs/weekly_digest.md
+```
+
+### 6. Turnkey starter kit setup (Termux / Linux)
+```bash
+bash kit/install.sh
+```
+See [`kit/README.md`](kit/README.md) and [`kit/CLOUDFLARE_ZERO_TRUST_RUNBOOK.md`](kit/CLOUDFLARE_ZERO_TRUST_RUNBOOK.md) for policy templates and Zero Trust verification (`python3 zero_trust_check.py`).
+
+### 7. Run the offline test suite & static checks
 ```bash
 PYTHONPATH=. PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -v -p timeout --timeout=15
 python3 ast_and_db_tools.py

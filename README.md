@@ -56,13 +56,17 @@ python3 agent.py --dry-run
 python3 agent.py --verify-chain
 ```
 
-### 3. Run the Gemini structured function-calling bridge
-Load your key from a `chmod 600` environment file (never commit it or pass it as a CLI flag):
+### 3. Run the structured function-calling bridge (Gemini or 100% offline Ollama)
+Load your Gemini key from a `chmod 600` environment file (never commit it or pass it as a CLI flag):
 ```bash
 export GEMINI_API_KEY="your-key-from-env"
 python3 autonomous_bridge.py --prompt "Run a dry-run security audit and verify the hash chain."
 ```
-If `GEMINI_API_KEY` is unset or the Gemini API is unreachable, `autonomous_bridge.py` degrades cleanly and falls back to the local loopback receiver (`127.0.0.1:8787/v1/bridge`).
+Or run **100% offline** against a local loopback Ollama daemon (`127.0.0.1:11434`, zero cloud API key required):
+```bash
+python3 autonomous_bridge.py --provider ollama --model llama3.2 --prompt "Check device health and verify the hash chain."
+```
+If the provider is unconfigured or unreachable, `autonomous_bridge.py` degrades cleanly and falls back to the local loopback receiver (`127.0.0.1:8787/v1/bridge`).
 
 ### 4. Start the loopback-only mock bridge server
 ```bash

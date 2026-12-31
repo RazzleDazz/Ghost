@@ -1,0 +1,68 @@
+name: Package Zero.Day Edge Security Kit
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package (e.g. v0.4.0)"
+        required: true
+        default: "v0.4.0"
+
+permissions:
+  contents: write
+
+jobs:
+  package-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout RazzleDazz/Ghost
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${EVENT_TAG:-$INPUT_TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build clean Zero.Day Edge Kit tarball and SHA256SUMS
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          STAGE_DIR="dist/zeroday-edge-kit-${TAG}"
+          mkdir -p "${STAGE_DIR}/kit"
+          cp \
+            README.md \
+            agent.py \
+            ast_and_db_tools.py \
+            audit_log_guard.py \
+            autonomous_bridge.py \
+            maintenance.py \
+            mock_server.py \
+            run.sh \
+            sqlite_guard.py \
+            state_guard.py \
+            zero_trust_check.py \
+            "${STAGE_DIR}/"
+          cp -r kit/. "${STAGE_DIR}/kit/"
+          chmod +x "${STAGE_DIR}/run.sh" "${STAGE_DIR}/kit/install.sh"
+
+          TARBALL="dist/zeroday-edge-kit-${TAG}.tar.gz"
+          tar -czf "${TARBALL}" -C dist "zeroday-edge-kit-${TAG}"
+          (cd dist && sha256sum "zeroday-edge-kit-${TAG}.tar.gz" > SHA256SUMS.txt)
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload kit tarball and checksums to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          gh release upload "${TAG}" \
+            "dist/zeroday-edge-kit-${TAG}.tar.gz" \
+            "dist/SHA256SUMS.txt" \
+            --clobber

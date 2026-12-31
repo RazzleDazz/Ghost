@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "profile": "zeroday-edge-default",
+  "storage": {
+    "min_free_gb": 5.0,
+    "keep_audit_json_logs": 50,
+    "bridge_audit_max_bytes": 262144,
+    "bridge_audit_backups": 3
+  },
+  "network": {
+    "mock_server_bind_host": "127.0.0.1",
+    "mock_server_port": 8787,
+    "require_cloudflare_access_edge_302": true
+  },
+  "ai_bridge": {
+    "default_model": "gemini-3.5-flash-lite",
+    "max_turns": 3,
+    "allow_shell_tools": false,
+    "allowed_tools": [
+      "run_security_audit",
+      "verify_audit_chain",
+      "collect_network_snapshot",
+      "check_device_health",
+      "scan_codebase_ast",
+      "maintain_event_db",
+      "check_baseline_drift"
+    ]
+  }
+}

@@ -15,6 +15,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional
 import agent
 import ast_and_db_tools
 import audit_log_guard
+import mock_server
 import state_guard
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -30,11 +32,14 @@ AUDIT_LOG_PATH = Path(os.environ.get("GHOST_BRIDGE_AUDIT_LOG", BASE_DIR / "bridg
 STATE_FILE_PATH = Path(os.environ.get("GHOST_BRIDGE_STATE_PATH", BASE_DIR / "bridge_state.json"))
 DEFAULT_MOCK_URL = "http://127.0.0.1:8787/v1/bridge"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
+DEFAULT_OLLAMA_MODEL = "llama3.2"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 MAX_TOOL_RESULT_BYTES = 16_384
 MAX_FUNCTION_TURNS = 5
 
 _SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SAFE_OLLAMA_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,96}$")
 _GOOGLE_API_KEY_RE = re.compile(r"AIza[0-9A-Za-z_-]{20,}")
 _QUERY_KEY_RE = re.compile(r"([?&]key=)[^&\s]+", re.IGNORECASE)
 _RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
@@ -740,6 +745,235 @@ def run_gemini_function_calling(
         return outcome
 
 
+def get_ollama_tool_declarations() -> List[Dict[str, Any]]:
+    """Convert Ghost's allowlisted Gemini declarations into Ollama/OpenAI tool schema."""
+    converted: List[Dict[str, Any]] = []
+    for decl in GEMINI_TOOL_DECLARATIONS:
+        raw_params = decl.get("parameters") or {}
+        raw_props = raw_params.get("properties") or {}
+        props: Dict[str, Any] = {}
+        for prop_name, prop_spec in raw_props.items():
+            props[prop_name] = {
+                "type": str(prop_spec.get("type", "string")).lower(),
+                "description": prop_spec.get("description", ""),
+            }
+        converted.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": decl["name"],
+                    "description": decl.get("description", ""),
+                    "parameters": {
+                        "type": "object",
+                        "properties": props,
+                    },
+                },
+            }
+        )
+    return converted
+
+
+def _validate_ollama_model(model: str) -> str:
+    candidate = (model or DEFAULT_OLLAMA_MODEL).strip()
+    if not _SAFE_OLLAMA_MODEL_RE.match(candidate) or ".." in candidate:
+        raise ValueError(f"Unsafe Ollama model identifier: {candidate!r}")
+    return candidate
+
+
+def _validate_ollama_url(url: str, allow_remote: bool = False) -> str:
+    candidate = (url or DEFAULT_OLLAMA_URL).strip()
+    parsed = urllib.parse.urlparse(candidate)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Invalid Ollama endpoint URL: {candidate!r}")
+    if not allow_remote and not mock_server.is_loopback_host(parsed.hostname):
+        raise ValueError(
+            f"Refusing non-loopback Ollama host {parsed.hostname!r}; pass allow_remote=True to override."
+        )
+    return candidate
+
+
+def run_ollama_function_calling(
+    prompt: str,
+    model: Optional[str] = None,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    allow_remote: bool = False,
+    max_turns: int = 3,
+    timeout: float = 30.0,
+    fallback_url: Optional[str] = DEFAULT_MOCK_URL,
+    db_path: Path = agent.DB_PATH,
+    log_dir: Path = agent.LOG_DIR,
+    base_dir: Path = BASE_DIR,
+    audit_log_path: Path = AUDIT_LOG_PATH,
+    state_path: Optional[Path] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Dict[str, Any]:
+    """
+    Execute a 100% offline/local Ollama tool-calling session using the same
+    7-tool read-only/maintenance allowlist as Gemini (no cloud API key needed).
+    Enforces loopback-only Ollama endpoints by default.
+    """
+    selected_model = _validate_ollama_model(
+        model or os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
+    )
+    safe_url = _validate_ollama_url(ollama_url, allow_remote=allow_remote)
+    bounded_turns = max(1, min(int(max_turns), MAX_FUNCTION_TURNS))
+
+    messages: List[Dict[str, Any]] = [
+        {"role": "system", "content": SYSTEM_INSTRUCTION},
+        {"role": "user", "content": sanitize_text(prompt)},
+    ]
+    executed_tools: List[Dict[str, Any]] = []
+    ollama_tools = get_ollama_tool_declarations()
+
+    try:
+        for turn in range(1, bounded_turns + 1):
+            request_body = {
+                "model": selected_model,
+                "messages": messages,
+                "tools": ollama_tools,
+                "stream": False,
+            }
+            resp = _post_json(safe_url, request_body, timeout=timeout)
+            if not (200 <= resp.status < 300):
+                raise RuntimeError(f"http_{resp.status}")
+            parsed = json.loads(resp.body)
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("message"), dict):
+                raise ValueError("ollama_invalid_response")
+
+            assistant_msg = parsed["message"]
+            tool_calls = assistant_msg.get("tool_calls")
+            if not isinstance(tool_calls, list):
+                tool_calls = []
+
+            messages.append(assistant_msg)
+
+            if not tool_calls:
+                final_text = sanitize_text(str(assistant_msg.get("content", "")).strip())
+                outcome = {
+                    "ok": True,
+                    "mode": "ollama_function_calling",
+                    "model": selected_model,
+                    "turns": turn,
+                    "tool_calls": executed_tools,
+                    "response_text": final_text,
+                }
+                append_bridge_audit(
+                    {
+                        "event": "ollama_session_ok",
+                        "model": selected_model,
+                        "turns": turn,
+                        "tool_count": len(executed_tools),
+                    },
+                    audit_log_path,
+                )
+                _record_bridge_state(
+                    {"mode": outcome["mode"], "ok": True, "turns": turn, "tool_count": len(executed_tools)},
+                    state_path,
+                )
+                return outcome
+
+            for call in tool_calls:
+                fn_obj = call.get("function") if isinstance(call, dict) else None
+                if not isinstance(fn_obj, dict):
+                    continue
+                tool_name = str(fn_obj.get("name", ""))
+                raw_args = fn_obj.get("arguments")
+                if isinstance(raw_args, str):
+                    try:
+                        raw_args = json.loads(raw_args) if raw_args.strip() else {}
+                    except json.JSONDecodeError:
+                        raw_args = "__invalid_json__"
+
+                tool_result = execute_allowed_tool(
+                    tool_name=tool_name,
+                    raw_args=raw_args,
+                    db_path=db_path,
+                    log_dir=log_dir,
+                    base_dir=base_dir,
+                )
+                executed_tools.append(
+                    {
+                        "turn": turn,
+                        "name": sanitize_text(tool_name),
+                        "ok": bool(tool_result.get("ok")),
+                        "error": tool_result.get("error"),
+                    }
+                )
+                append_bridge_audit(
+                    {
+                        "event": "ollama_tool_exec",
+                        "turn": turn,
+                        "tool": tool_name,
+                        "ok": bool(tool_result.get("ok")),
+                        "error": tool_result.get("error"),
+                    },
+                    audit_log_path,
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "content": json.dumps(tool_result, sort_keys=True, separators=(",", ":")),
+                    }
+                )
+
+        outcome = {
+            "ok": False,
+            "mode": "ollama_max_turns_reached",
+            "model": selected_model,
+            "turns": bounded_turns,
+            "tool_calls": executed_tools,
+            "error": "max_turns_exceeded",
+        }
+        append_bridge_audit(
+            {
+                "event": "ollama_max_turns_reached",
+                "model": selected_model,
+                "turns": bounded_turns,
+                "tool_count": len(executed_tools),
+            },
+            audit_log_path,
+        )
+        _record_bridge_state({"mode": outcome["mode"], "ok": False}, state_path)
+        return outcome
+
+    except Exception as exc:
+        safe_error = sanitize_text(str(exc))
+        append_bridge_audit(
+            {
+                "event": "ollama_session_failed",
+                "model": selected_model,
+                "error": safe_error,
+            },
+            audit_log_path,
+        )
+        fallback_outcome = None
+        if fallback_url:
+            fallback_outcome = dispatch_with_failover(
+                payload={
+                    "source": "autonomous_bridge",
+                    "mode": "ollama_error_fallback",
+                    "error": safe_error,
+                    "tool_calls_completed": len(executed_tools),
+                },
+                primary_url=None,
+                fallback_url=fallback_url,
+                max_retries=1,
+                timeout=min(timeout, 3.0),
+                audit_log_path=audit_log_path,
+                sleep_fn=sleep_fn,
+            )
+        outcome = {
+            "ok": False,
+            "mode": "fallback_ollama_error",
+            "model": selected_model,
+            "error": safe_error,
+            "tool_calls": executed_tools,
+            "fallback": fallback_outcome,
+        }
+        _record_bridge_state({"mode": outcome["mode"], "ok": False, "error": safe_error}, state_path)
+        return outcome
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Ghost Agent Autonomous Bridge")
     parser.add_argument(
@@ -750,18 +984,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--prompt",
         default="",
-        help="Run a Gemini structured function-calling turn using GEMINI_API_KEY from environment",
+        help="Run a structured function-calling turn using Gemini or local Ollama",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=("gemini", "ollama"),
+        default=os.environ.get("GHOST_AI_PROVIDER", "gemini"),
+        help="AI provider for --prompt: gemini (default) or local offline ollama",
     )
     parser.add_argument(
         "--model",
-        default=os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
-        help=f"Gemini model name (default: {DEFAULT_GEMINI_MODEL})",
+        default="",
+        help=f"Model name (defaults: {DEFAULT_GEMINI_MODEL} for gemini, {DEFAULT_OLLAMA_MODEL} for ollama)",
+    )
+    parser.add_argument(
+        "--ollama-url",
+        default=os.environ.get("GHOST_OLLAMA_URL", DEFAULT_OLLAMA_URL),
+        help=f"Local Ollama chat endpoint (default: {DEFAULT_OLLAMA_URL})",
+    )
+    parser.add_argument(
+        "--allow-remote-ollama",
+        action="store_true",
+        help="Explicitly allow a non-loopback Ollama endpoint URL",
     )
     parser.add_argument(
         "--max-turns",
         type=int,
         default=3,
-        help="Max Gemini function-calling turns (1-5)",
+        help="Max structured function-calling turns (1-5)",
     )
     parser.add_argument(
         "--db",
@@ -788,15 +1038,27 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.prompt:
-        outcome = run_gemini_function_calling(
-            prompt=args.prompt,
-            model=args.model,
-            max_turns=args.max_turns,
-            max_retries=args.max_retries,
-            fallback_url=args.fallback_url or None,
-            db_path=args.db,
-            state_path=STATE_FILE_PATH,
-        )
+        if args.provider == "ollama":
+            outcome = run_ollama_function_calling(
+                prompt=args.prompt,
+                model=args.model or None,
+                ollama_url=args.ollama_url,
+                allow_remote=args.allow_remote_ollama,
+                max_turns=args.max_turns,
+                fallback_url=args.fallback_url or None,
+                db_path=args.db,
+                state_path=STATE_FILE_PATH,
+            )
+        else:
+            outcome = run_gemini_function_calling(
+                prompt=args.prompt,
+                model=args.model or None,
+                max_turns=args.max_turns,
+                max_retries=args.max_retries,
+                fallback_url=args.fallback_url or None,
+                db_path=args.db,
+                state_path=STATE_FILE_PATH,
+            )
         print(json.dumps(outcome))
         return 0 if outcome["ok"] else 1
 
